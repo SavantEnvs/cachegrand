@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+#
+# mayhem/build.sh — build this repo's fuzz harness(es). EDIT per repo.
+#
+# Runs inside the commit image (mayhem/Dockerfile) as `mayhem` in /mayhem. The base image
+# (ghcr.io/savantenvs/base) already exports the build contract — use these, don't redefine:
+#   CC, CXX             stock clang / clang++
+#   LIB_FUZZING_ENGINE  -fsanitize=fuzzer   (link into each harness that has a LLVMFuzzer entry)
+#   SANITIZER_FLAGS     -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
+#                       (ASan + UBSan, both set to HALT — so Mayhem catches memory AND UB defects)
+#   DEBUG_FLAGS         -g -gdwarf-3   (DWARF debug info — always on for fuzz/standalone builds,
+#                       independent of the sanitizer off-switch; DWARF version must be < 4)
+#   RUST_DEBUG_FLAGS    -C debuginfo=2 -C force-frame-pointers=yes -C llvm-args=-gdwarf-3
+#                       (thread through RUSTFLAGS on every cargo-fuzz build)
+#   GO_DEBUG_FLAGS      -gcflags=all=-N -l
+#                       (thread through go build / go-fuzz-build so the linked ELF keeps symbols)
+#   SRC                 /mayhem (the repo source)
+#
+# Contract: build EVERYTHING here — one runnable binary per fuzz harness, AND the project's test
+# suite (so mayhem/test.sh only has to RUN it, never compile). Keep it ADDITIVE (build upstream as
+# upstream documents; don't edit upstream files). IMPORTANT: build the PROJECT ITSELF with
+# $SANITIZER_FLAGS and $DEBUG_FLAGS (not just the harness) so the fuzzed code is instrumented
+# AND carries DWARF < 4 symbols — otherwise ASan/UBSan only see the harness, not the library
+# you're trying to find bugs in, and backtraces won't resolve project source lines. Build the TEST
+# suite with the project's NORMAL flags (a clean, independent build) so test.sh stays an honest
+# functional oracle and won't false-fail on benign UB. Leave the test binary/runner where test.sh
+# expects it.
+set -euo pipefail
+
+# clang rejects SOURCE_DATE_EPOCH='' (empty) — it must be unset or a valid integer.
+[ -n "${SOURCE_DATE_EPOCH:-}" ] || unset SOURCE_DATE_EPOCH
+
+# Build knobs come from the ENVIRONMENT (overridable), with sane defaults — no if-statements,
+# just parameter-expansion fallbacks. Default sanitizers are the base's ASan+UBSan (halting); override
+# per build via the Dockerfile's `--build-arg SANITIZER_FLAGS="..."`.
+# NB: SANITIZER_FLAGS uses `=` (no colon) on purpose — `=` only fills when the var is UNSET, so an
+# explicit EMPTY value (`--build-arg SANITIZER_FLAGS=`) is honored and builds with NO sanitizers
+# (useful when you want the program's natural crash / full backtrace, not an ASan report). The other
+# knobs use `:=` (default on empty too). MAYHEM_JOBS sets build parallelism (falls back to nproc).
+: "${SANITIZER_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer}"
+# DEBUG_FLAGS carries DWARF debug info INDEPENDENTLY of the sanitizer off-switch (so an empty
+# SANITIZER_FLAGS still yields DWARF symbols). DWARF MUST be < 4 (Mayhem triage can't read >=4); clang-19's
+# plain `-g` emits DWARF-5, so `-gdwarf-3` is explicit. Apply $DEBUG_FLAGS to the fuzz/harness/standalone
+# builds (NOT the test/oracle build). Rust/Go carry the same intent via their language flags below.
+: "${DEBUG_FLAGS:=-g -gdwarf-3}"
+: "${RUST_DEBUG_FLAGS:=-C debuginfo=2 -C force-frame-pointers=yes -C llvm-args=-gdwarf-3}"
+: "${GO_DEBUG_FLAGS:=-gcflags=all=-N -l}"
+: "${CC:=clang}" ; : "${CXX:=clang++}" ; : "${LIB_FUZZING_ENGINE:=-fsanitize=fuzzer}"
+: "${MAYHEM_JOBS:=$(nproc)}"
+# COVERAGE_FLAGS: empty by default → no effect on the normal oracle build. Set it via the Dockerfile's
+# `--build-arg COVERAGE_FLAGS="-fprofile-instr-generate -fcoverage-mapping"` to instrument the TEST
+# build for source-coverage measurement (how much of the project the test suite actually exercises —
+# a quality signal for the oracle; complements the anti-reward-hack sabotage check). APPEND it to the
+# test build's compile+link flags in step 3 (NOT the fuzz build); after `test.sh` runs, merge with
+# `llvm-profdata` and report with `llvm-cov`. Empty value is honored (`=`, not `:=`).
+: "${COVERAGE_FLAGS=}"
+export SANITIZER_FLAGS DEBUG_FLAGS RUST_DEBUG_FLAGS GO_DEBUG_FLAGS CC CXX LIB_FUZZING_ENGINE MAYHEM_JOBS COVERAGE_FLAGS
+
+cd "$SRC"
+
+# cachegrand's own CMake build fetches sentry/liburing/mimalloc/... at configure time and generates
+# the redis command scaffolding. Steps 1-2 (the fuzz targets) compile only the code they reach; the fuzzed code (config loader, RESP reader and what they pull in) is
+# compiled here directly, from the project's sources, into a static library. System -dev packages come
+# from the Dockerfile (libcyaml, t1ha, libyaml, libnuma, liburing, mimalloc, ...), so nothing is fetched. Step 3 builds
+# all of src/ for upstream's unit tests.
+SHIM="$SRC/mayhem/shim"        # cmake_config.h / cmake_config.c normally generated by CMake
+BUILD="$SRC/mayhem/build"
+CYAML=/opt/toolchains/deps/libcyaml-1.2.0
+HTTPP=/opt/toolchains/deps/nodejs-http-parser-2.9.4/src
+T1HA=/opt/toolchains/deps/erthink-t1ha-8645727
+INCS="-I$T1HA/include -I$HTTPP -I$CYAML/include -I$SHIM -I$SRC/src -I$SRC/src/data_structures/hashtable/mcmp"
+LIBS="$CYAML/lib/libcyaml.a $T1HA/lib/libt1ha.a -lyaml -lnuma -latomic -luring -lmimalloc -lpthread -lm"
+mkdir -p "$BUILD/fuzz" "$BUILD/test"
+
+SOURCES=$(cd "$SRC" && find src -name '*.c' ! -name main.c ! -path 'src/module/redis/*' ! -path 'src/network/*' \
+    ! -path 'src/storage/*' ! -path 'src/worker/*' ! -path '*sentry*' ! -name utils_string_avx2.c \
+    ! -name hash_crc32c_sse42.c ! -name hashtable_support_op_arch.c | LC_ALL=C sort)
+
+compile_objs() { # compile_objs <outdir> <flags...>
+    local out="$1"; shift
+    for f in $SOURCES; do
+        printf '%s %s\n' "$f" "$out/$(echo "$f" | tr / _).o"
+    done | xargs -P "$MAYHEM_JOBS" -L1 bash -c 'f="$0"; o="$1"; clang -c -mcx16 -include cmake_config.h '"$INCS"' '"$*"' "$f" -o "$o"'
+    clang -c -include cmake_config.h $INCS "$@" "$SHIM/cmake_config.c" -o "$out/cmake_config.o"
+    rm -f "$out/libcachegrand-mayhem.a"
+    ar rcs "$out/libcachegrand-mayhem.a" "$out"/*.o
+}
+
+# 1) the project, sanitized, DWARF 3
+compile_objs "$BUILD/fuzz" -O1 $SANITIZER_FLAGS $DEBUG_FLAGS -fsanitize=fuzzer-no-link
+clang -c $SANITIZER_FLAGS $DEBUG_FLAGS "$SRC/mayhem/lsan_off.cc" -o "$BUILD/lsan_off.o"
+
+# 2) harnesses: libFuzzer + standalone reproducer
+# fuzz_http_request pulls in module_prometheus.c, whose other functions reference layers not built here: link stubs.
+clang -c $SANITIZER_FLAGS $DEBUG_FLAGS "$SRC/mayhem/http_stubs.c" -o "$BUILD/http_stubs.o"
+# nodejs http_parser, instrumented, with the flags upstream's 3rdparty/nodejs-http-parser.cmake uses (STRICT=0)
+clang -c -O2 -fPIC -DHTTP_PARSER_STRICT=0 $SANITIZER_FLAGS $DEBUG_FLAGS -fsanitize=fuzzer-no-link "$HTTPP/http_parser.c" -o "$BUILD/http_parser.o"
+for h in fuzz_config fuzz_resp_reader fuzz_http_request; do
+    EXTRA_OBJS=""; [ "$h" != fuzz_http_request ] || EXTRA_OBJS="$BUILD/http_stubs.o $BUILD/http_parser.o"
+    clang -c -mcx16 -include cmake_config.h $INCS -O1 $SANITIZER_FLAGS $DEBUG_FLAGS -fsanitize=fuzzer-no-link "$SRC/mayhem/$h.c" -o "$BUILD/$h.o"
+    clang $SANITIZER_FLAGS $DEBUG_FLAGS $LIB_FUZZING_ENGINE "$BUILD/$h.o" "$BUILD/fuzz/libcachegrand-mayhem.a" \
+        "$BUILD/lsan_off.o" $EXTRA_OBJS $LIBS -o "$SRC/$h"
+    clang $SANITIZER_FLAGS $DEBUG_FLAGS "$STANDALONE_FUZZ_MAIN" "$BUILD/$h.o" "$BUILD/fuzz/libcachegrand-mayhem.a" \
+        "$BUILD/lsan_off.o" $EXTRA_OBJS $LIBS -o "$SRC/$h-standalone"
+done
+
+# 3) the test suite (C++ with g++, as upstream's CI does: its headers do void* arithmetic, which clang++ rejects),
+# project's NORMAL flags (no sanitizers): upstream's own Catch2 unit tests (tests/unit_tests) against
+# the WHOLE of src/ (the harness library above leaves out the server layers), built the way upstream's CMake does:
+# Redis command scaffolding generated, dependencies from /opt/toolchains/deps (Dockerfile), Release flags (-DNDEBUG).
+C2=/opt/toolchains/deps/catch2-3.3.2
+MBEDTLS=/opt/toolchains/deps/mbedtls-2.28.8     # upstream's network code needs the 2.x API (ssl_internal.h)
+HIREDIS=/opt/toolchains/deps/hiredis-1.1.0/src
+SENTRY=/opt/toolchains/deps/sentry-native-0.7.17
+T="$BUILD/test"; GEN="$T/gen"; rm -rf "$T" "$GEN"; mkdir -p "$T/ut" "$GEN"
+python3 "$SRC/tools/redis-commands-scaffolding-generator/generate-commands-scaffolding.py" --module-name redis \
+    --files-prefix module_redis_autogenerated_commands --commands-json-path "$SRC/src/module/redis/commands.json" \
+    --commands-scaffolding-path "$GEN"
+CMD_DEFS=$(for f in "$SRC"/src/module/redis/command/module_redis_command_*.c; do
+    printf -- '-D%s_CALLBACK_PROVIDED ' "$(basename "$f" .c | tr a-z A-Z)"; done)
+TINCS="-I$MBEDTLS/include -I$SENTRY/include -I$HIREDIS $INCS -I$GEN -I$GEN/commands"
+TLIBS="$MBEDTLS/lib/libmbedtls.a $MBEDTLS/lib/libmbedx509.a $MBEDTLS/lib/libmbedcrypto.a $SENTRY/lib/libsentry.a \
+    $CYAML/lib/libcyaml.a $T1HA/lib/libt1ha.a $HIREDIS/../lib/libhiredis.a -lyaml -lnuma -latomic -luring -lmimalloc -lcurl -llzf -lpthread -lm -ldl"
+TFLAGS="-mcx16 -include cmake_config.h $TINCS $CMD_DEFS -O1 -DNDEBUG $COVERAGE_FLAGS"
+# all of src/, except main.c and the files upstream builds separately with their own ISA flags (below)
+TSOURCES=$(cd "$SRC" && find src -name '*.c' ! -name main.c ! -name utils_string_avx2.c ! -name hash_crc32c_sse42.c \
+    ! -name hashtable_support_op_arch.c | LC_ALL=C sort)
+{
+    for f in $TSOURCES; do printf '%s %s\n' "$SRC/$f" "$T/$(echo "$f" | tr / _).o"; done
+    for f in "$GEN"/module_redis_autogenerated_commands_callbacks.c "$GEN"/module_redis_autogenerated_commands_contexts.c; do
+        printf '%s %s\n' "$f" "$T/gen_$(basename "$f").o"; done
+    printf '%s %s\n' "$SRC/mayhem/shim/cmake_config.c" "$T/cmake_config.o"
+} | xargs -P "$MAYHEM_JOBS" -L1 bash -c 'clang -c -w '"$TFLAGS"' "$0" -o "$1"'
+# the architecture-specific objects upstream's src/CMakeLists.txt builds with their own flags (minus gcc-only
+# -mno-avx256-split-unaligned-load, which clang rejects)
+A="-c -w $TFLAGS"
+clang $A -mavx2 -mbmi -mfma -mtune=haswell "$SRC/src/utils_string_avx2.c" -o "$T/arch_utils_string_avx2.o" &
+clang $A -msse4.2 -mpclmul "$SRC/src/hash/hash_crc32c_sse42.c" -o "$T/arch_hash_crc32c_sse42.o" &
+clang $A -mno-avx512f -mavx2 -mavx -mbmi -mbmi2 -mfma -mtune=haswell -DCACHEGRAND_HASHTABLE_MCMP_SUPPORT_OP_ARCH_SUFFIX=avx2 \
+    "$SRC/src/data_structures/hashtable/mcmp/hashtable_support_op_arch.c" -o "$T/arch_hashtable_avx2.o" &
+clang $A -mno-avx512f -mno-avx2 -mavx -mbmi -mbmi2 -DCACHEGRAND_HASHTABLE_MCMP_SUPPORT_OP_ARCH_SUFFIX=avx \
+    "$SRC/src/data_structures/hashtable/mcmp/hashtable_support_op_arch.c" -o "$T/arch_hashtable_avx.o" &
+clang $A -mno-avx512f -mno-avx2 -mno-avx -DCACHEGRAND_HASHTABLE_MCMP_SUPPORT_OP_ARCH_SUFFIX=loop \
+    "$SRC/src/data_structures/hashtable/mcmp/hashtable_support_op_arch.c" -o "$T/arch_hashtable_loop.o" &
+clang $A "$SRC/src/fiber/arch/x86-64/fiber_context.s" -o "$T/arch_fiber_context.o" &
+clang $A -DHTTP_PARSER_STRICT=0 "$HTTPP/http_parser.c" -o "$T/dep_http_parser.o" &   # upstream: 3rdparty/nodejs-http-parser.cmake
+for pid in $(jobs -p); do wait "$pid"; done
+ar rcs "$T/libcachegrand-test.a" "$T"/*.o
+
+# Upstream's unit tests that are NOT built here, each for a reason (everything else under tests/unit_tests is):
+#   modules/redis/command/, modules/prometheus/: each test starts a cachegrand worker (io_uring, a listening socket)
+#       and talks to it with a Redis/HTTP client; the fixture segfaults without io_uring
+#   *iouring*, *io-uring*, worker/test-worker.cpp, test-program*.cpp, test-signal-handler-thread.cpp: need io_uring or
+#       start a whole server and signal it; they fail or segfault in the image build sandbox
+#   network/ (the tests, not network_tests_support.c): need DNS (www.google.it) and non-loopback sockets, TLS
+#       tests need generated certificates
+#   support/sentry/: needs a sentry backend and network access
+#   test-hugepages.cpp: needs reserved hugepages on the host
+# (the .c files are the tests' support code, which the fixtures of the tests built here link)
+TESTS=$(cd "$SRC/tests/unit_tests" && find . \( -name 'test-*.cpp' -o -name '*.c' \) \
+    ! -path './modules/redis/command/*' ! -path './modules/prometheus/*' ! -path './support/sentry/*' \
+    ! -name '*iouring*' ! -name '*io-uring*' ! -name 'test-worker.cpp' ! -name 'test-program*.cpp' \
+    ! -name 'test-signal-handler-thread.cpp' ! -name 'test-hugepages.cpp' ! -path './network/*/*' \
+    ! -name 'test-network-tls.cpp' | sed 's|^\./||' | LC_ALL=C sort)
+# The binary sits three directories below the repo root and has the fixtures next to it, which is where the tests look
+# for etc/cachegrand.yaml.skel (../../../etc) and tests/unit_tests/fixtures.
+UT_BIN="$SRC/mayhem/build/ut"
+mkdir -p "$UT_BIN/fixtures"
+cp "$SRC"/tests/unit_tests/fixtures/* "$UT_BIN/fixtures/"
+for f in $TESTS main.cpp; do
+    printf '%s %s\n' "$f" "$T/ut/$(echo "$f" | tr / _).o"
+done | xargs -P "$MAYHEM_JOBS" -L1 bash -c 'f="$0"; o="$1"; case "$f" in *.c) cc=clang; x="";; *) cc=g++; x="-std=c++17 -fpermissive";; esac
+    $cc -c -w -mavx2 -mbmi -mbmi2 -mfma -I'"$C2"'/include -I'"$SRC"'/tests/unit_tests '"$TFLAGS"' $x "'"$SRC"'/tests/unit_tests/$f" -o "$o"'
+# the FUNCTION_CTOR objects (module registration, ...) are only reachable through their constructor pointer, which a
+# static library would drop: force them in, as upstream's tests/unit_tests/CMakeLists.txt does (linker_options.txt)
+CTORS=$(nm --format=posix "$T/libcachegrand-test.a" 2>/dev/null | grep '_[cd]tors_fp' | cut -d' ' -f1 | sort -u | sed 's/^/-Wl,-u/' | tr '\n' ' ')
+g++ $COVERAGE_FLAGS $CTORS "$T"/ut/*.o "$T/libcachegrand-test.a" "$C2/lib/libCatch2.a" $TLIBS -o "$UT_BIN/cachegrand-tests"

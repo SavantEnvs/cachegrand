@@ -1,0 +1,9 @@
+*4
+$8
+SETRANGE
+$3
+key
+$1
+5
+$24
+value-longer-than-header

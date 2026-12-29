@@ -1,0 +1,7 @@
+ GET /nothing HTTP/1.1
+Host: a
+User-Agent: x
+X-A: 1
+X-B: 2
+X-C: 3
+

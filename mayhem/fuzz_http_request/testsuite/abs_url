@@ -1,0 +1,2 @@
+GET http://example.com/metrics?x=1#f HTTP/1.0
+

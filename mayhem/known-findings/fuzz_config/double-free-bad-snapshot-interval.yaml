@@ -1,0 +1,66 @@
+cpus:
+  - all
+workers_per_cpus: 1
+run_in_foreground: false
+pidfile_path: /var/run/cachegrand/cachegrand.pid
+network:
+  backend: io_uring
+  max_clients: 100
+  listen_backlog: 100
+modules:
+  - type: redis
+    redis:
+      max_key_length: 8192
+      max_command_length: 536870912
+      max_command_arguments: 10000
+      strict_parsing: false
+      require_authentication: false
+    network:
+      timeout:
+        read_ms: -1
+        write_ms: 10000
+      bindings:
+        - host: 0.0.0.0
+          port: 6379
+        - host: 0.0.0.0
+          port: 6380
+        - host: "::"
+          port: 6379
+        - host: "::"
+          port: 6380
+  - type: prometheus
+    network:
+      timeout:
+        read_ms: -1
+        write_ms: 10000
+      bindings:
+        - host: 0.0.0.0
+          port: 9090
+database:
+  max_user_databases: 64
+  limits:
+    hard:
+      max_keys: 1000000
+  snapshots:
+    path: /var/lib/cachegrand/dump.rdb
+    interval: zzz
+    snapshot_at_shutdown: true
+    min_keys_changed: 1
+    min_data_changed: 0
+    rotation:
+      max_files: 10
+  backend: memory
+  memory:
+    limits:
+      hard:
+        max_memory_usage: 75%
+      soft:
+        max_memory_usage: 70%
+  keys_eviction:
+    policy: lru
+    only_ttl: false
+sentry:
+  enable: false
+logs:
+  - type: console
+    level: [ all, no-verbose, no-debug]
